@@ -15,7 +15,7 @@ from orders.services.customers import split_name
 from orders.services.dispatch_queue import mark_sent, queue_text, queue_webjoint
 from orders.services.engine import add_order, add_storefront_order
 from orders.services.eta import estimate_window
-from orders.services.note import get_order_notes
+from orders.services.note import get_order_notes, get_storefront_order_notes
 from orders.services.pricing import is_under_min, round_money
 from orders.services.webhook_payload import NewOrderPayload, is_weedmaps_source, parse_new_order
 
@@ -42,13 +42,34 @@ def handle_new_order(data: dict) -> None:
         return
 
     if special_address == SpecialAddress.Kind.STOREFRONT:
-        # walk-in storefront pickup: no driver, no ETA, no dispatch SMS; just persisted
-        # so the nightly 3rd St restock digest can pick it up
-        add_storefront_order(**payload.order_fields())
+        # walk-in storefront pickup: no driver, no ETA, no dispatch SMS. It is persisted so the
+        # nightly 3rd St restock digest can pick it up. In WebJoint it is dispatched (if still
+        # Pending), gets a payment note and has its items pulled from the 3rd St kit, so its
+        # WebJoint id and payment type are saved too.
+        order = add_storefront_order(
+            webjoint_id=payload.webjoint_id, payment_type=payload.payment_type, **payload.order_fields()
+        )
+        _handle_storefront_webjoint_work(payload, order)
         return
 
     payload.require_delivery_fields()
     _handle_delivery_order(payload)
+
+
+def _handle_storefront_webjoint_work(payload: NewOrderPayload, order: Order) -> None:
+    # nothing on a completed order can be changed in WebJoint, so there is nothing to do for one
+    if payload.is_completed:
+        logger.warning(
+            "new_order %s: storefront order is already completed; its WebJoint work was skipped", payload.order_id
+        )
+        return
+    queue_webjoint(
+        tasks.prepare_third_st_order_task,
+        payload.order_id,
+        payload.webjoint_id,
+        payload.is_pending,
+        get_storefront_order_notes(order),
+    )
 
 
 def _handle_delivery_order(payload: NewOrderPayload) -> None:
@@ -59,7 +80,10 @@ def _handle_delivery_order(payload: NewOrderPayload) -> None:
     # WebJoint's webhook always labels Weedmaps orders "Cash", so their real payment type is
     # looked up on Weedmaps by a background task; until it lands the order's payment_type stays
     # empty and the dashboard holds Send.
-    resolve_payment = is_weedmaps_source(payload.source)
+    # A merchant pay customer is exempt: they pay that way whatever the order says.
+    first_name, last_name = split_name(payload.customer_name)
+    resolve_payment = is_weedmaps_source(payload.source) and not config.is_merchant_pay_customer(first_name, last_name)
+    under_min = is_under_min(payload.subtotal, round_money(payload.discount), payload.city)
 
     order = add_order(
         order_city=payload.city,
@@ -71,15 +95,14 @@ def _handle_delivery_order(payload: NewOrderPayload) -> None:
         # applied if the order is assigned to a driver later
         scheduled_start=payload.scheduled_start,
         scheduled_end=payload.scheduled_end,
+        under_min=under_min,
         **payload.order_fields(),
     )
     # nobody was on shift: the order is saved without a driver and waits in the Dispatch
     # Queue as an Unassigned card (see dispatch_queue.assign_driver)
     unassigned = order.driver_id is None
 
-    first_name, last_name = split_name(payload.customer_name)
     no_text = config.is_no_text_customer(payload.customer_name)
-    under_min = is_under_min(payload.subtotal, round_money(payload.discount), payload.city)
 
     # an under-minimum order gets its text now (it has no ETA window to review). A normal
     # order gets its ETA window worked out and saved here; the text is built later, at send
@@ -116,5 +139,7 @@ def _handle_delivery_order(payload: NewOrderPayload) -> None:
     # first in the browser queue, since a dispatcher is waiting on it
     if resolve_payment:
         tasks.resolve_payment_type_task.delay(order_id, write_notes=no_text and not under_min and not unassigned)
-    # pull the order's items, and dispatch it if it's still Pending
-    queue_webjoint(tasks.prepare_order_task, order_id, payload.webjoint_id, payload.is_pending)
+    # pull the order's items, and dispatch it if it's still Pending. An under-minimum order is not
+    # dispatched: the customer has been asked to add to it (or it gets cancelled), so it must not go
+    # out with a driver. Its WebJoint note is only UNDER_MIN_NOTE, with no total and no ETA.
+    queue_webjoint(tasks.prepare_order_task, order_id, payload.webjoint_id, payload.is_pending and not under_min)

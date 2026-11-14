@@ -89,6 +89,9 @@ class Order(models.Model):
     last_error_after_commit = models.BooleanField(default=False)
     # placeholder order (city only) that tracks where a driver is heading
     is_shell = models.BooleanField(default=False)
+    # below its city's minimum when it came in: the customer was texted about it and it is not
+    # dispatched to a driver in WebJoint. Shown as a tag on the dashboard.
+    under_min = models.BooleanField(default=False)
     # restock tab: a completed delivery order is "reconciled" once the dispatcher
     # ticks it under Restock Time (its items join the restock list), and
     # "cleared" once Complete Restock empties that list

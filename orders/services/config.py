@@ -1,9 +1,11 @@
 # imports from std lib
 from decimal import Decimal
-from typing import List, Optional
+from typing import Iterable, List, Optional, Set
 
 # imports from project
-from orders.models import City, CustomerFlag, SpecialAddress
+from orders.constants import PaymentType
+from orders.models import City, CustomerFlag, Order, SpecialAddress
+from orders.services.customers import split_name
 
 # Business config that used to be hard-coded in constants.py and views.py. It lives
 # in the database (edit it in Django admin at /admin/), so the web server and the
@@ -29,6 +31,35 @@ def _flagged(full_name: str, **flag) -> bool:
 # is "<name> <last_name>" a customer who gets the merchant-pay link?
 def is_merchant_pay_customer(name: str, last_name: str) -> bool:
     return _flagged(f"{name} {last_name}", merchant_pay=True)
+
+
+def _name_key(customer_name: str) -> str:
+    """A customer name as the flag lookup sees it: the first two words, any capitalization."""
+    return " ".join(split_name(customer_name)).strip().lower()
+
+
+# the (lowercased) names of every merchant-pay customer, in one query
+def merchant_pay_names() -> Set[str]:
+    return {
+        " ".join(name.split()).lower()
+        for name in CustomerFlag.objects.filter(merchant_pay=True).values_list("name", flat=True)
+    }
+
+
+# is this a merchant-pay order? Merchant pay is not a payment choice on the storefront: it is only
+# ever applied to the customers flagged for it, so the flag decides, whatever payment type the
+# order came in with. Pass names=merchant_pay_names() when checking many orders.
+def is_merchant_pay_order(order: Order, names: Optional[Iterable[str]] = None) -> bool:
+    if order.payment_type == PaymentType.MERCHANT_PAY:
+        return True
+    if names is None:
+        names = merchant_pay_names()
+    return _name_key(order.customer_name) in names
+
+
+# how this order is really paid: merchant pay for a customer on the list, else what the order says
+def effective_payment_type(order: Order, names: Optional[Iterable[str]] = None) -> str:
+    return PaymentType.MERCHANT_PAY if is_merchant_pay_order(order, names) else order.payment_type
 
 
 # is this customer one we never text?

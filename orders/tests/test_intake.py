@@ -27,6 +27,7 @@ class TestNewOrderView(
     # the browser tasks are patched where they are defined; everything else where intake uses it
     TASK_NAMES = (
         "fill_order_notes_task",
+        "prepare_third_st_order_task",
         "prepare_order_task",
         "resolve_payment_type_task",
         "send_message_task",
@@ -47,6 +48,7 @@ class TestNewOrderView(
             "under_min_text": {"return_value": "msg"},
             "is_under_min": {"return_value": False},
             "get_order_notes": {"return_value": "notes"},
+            "get_storefront_order_notes": {"return_value": "TTP: $50"},
             **{name: {} for name in self.TASK_NAMES},
         }
         defaults.update(overrides)
@@ -107,6 +109,45 @@ class TestNewOrderView(
         mocks["add_storefront_order"].assert_called_once()
         mocks["add_order"].assert_not_called()
         mocks["estimate_window"].assert_not_called()
+        # the WebJoint id and payment type are saved with it
+        kwargs = mocks["add_storefront_order"].call_args.kwargs
+        self.assertEqual(kwargs["webjoint_id"], WJ_ID)
+        self.assertEqual(kwargs["payment_type"], "Cash")
+        mocks["prepare_order_task"].delay.assert_not_called()  # none of the delivery work
+
+    # a 3rd St order's WebJoint work: dispatch (if Pending) + payment note + 3rd St kit pull, one job
+    THIRD_ST = {"city": "Davis", "number": "526", "street": "3rd Street", "zip": "95616"}
+
+    def _third_st(self, **changes):
+        payload = dict(SAMPLE_ORDER, shipping=self.THIRD_ST, **changes)
+        return self._run(payload=payload)
+
+    def test_a_pending_third_st_order_is_dispatched_noted_and_pulled_in_one_job(self):
+        _, mocks = self._third_st(status="Pending")
+        mocks["prepare_third_st_order_task"].delay.assert_called_once_with(WJ_ID, True, "TTP: $50")
+
+    def test_a_third_st_order_that_is_not_pending_is_noted_and_pulled_but_not_dispatched(self):
+        _, mocks = self._third_st(status="Ready")
+        mocks["prepare_third_st_order_task"].delay.assert_called_once_with(WJ_ID, False, "TTP: $50")
+
+    def test_a_completed_third_st_order_is_saved_but_gets_no_webjoint_work(self):
+        # nothing on a completed order can be changed in WebJoint
+        with self.assertLogs("orders.services.intake", "WARNING"):
+            _, mocks = self._third_st(status="Completed")
+        mocks["add_storefront_order"].assert_called_once()
+        mocks["prepare_third_st_order_task"].delay.assert_not_called()
+
+    def test_a_third_st_order_without_a_webjoint_id_is_saved_but_not_queued(self):
+        payload = dict(SAMPLE_ORDER, shipping=self.THIRD_ST)
+        payload.pop("_id")
+        with self.assertLogs("orders.services.dispatch_queue", "WARNING"):
+            _, mocks = self._run(payload=payload)
+        mocks["add_storefront_order"].assert_called_once()
+        mocks["prepare_third_st_order_task"].delay.assert_not_called()
+
+    def test_a_delivery_order_never_pulls_from_the_third_st_kit(self):
+        _, mocks = self._run()
+        mocks["prepare_third_st_order_task"].delay.assert_not_called()
 
     def test_non_third_st_davis_order_still_dispatches_normally(self):
         # sanity check the routing isn't overbroad — an ordinary Davis delivery
@@ -174,6 +215,14 @@ class TestNewOrderView(
         mocks["fill_order_notes_task"].delay.assert_not_called()
         mocks["resolve_payment_type_task"].delay.assert_called_once_with("6767008", write_notes=True)
 
+    def test_a_weedmaps_order_from_a_merchant_pay_customer_does_not_wait_for_the_payment_lookup(self):
+        # the payment type is irrelevant for them: they pay by merchant pay whatever it says
+        payload = dict(SAMPLE_ORDER, customer={**SAMPLE_ORDER["customer"], "name": "Imran Rahim"})
+        _, mocks = self._run(payload=payload)
+        mocks["resolve_payment_type_task"].delay.assert_not_called()
+        self.assertEqual(mocks["add_order"].call_args.kwargs["weedmaps_order_id"], "")
+        mocks["send_merchant_pay_link_task"].delay.assert_called_once()
+
     def test_weedmaps_under_min_order_does_not_wait_for_payment_type(self):
         _, mocks = self._run(is_under_min={"return_value": True})
         mocks["fill_order_notes_task"].delay.assert_called_once_with(WJ_ID, "reached out about under min")
@@ -202,6 +251,28 @@ class TestNewOrderView(
         mocks["prepare_order_task"].delay.assert_called_once_with(WJ_ID, False)
         mocks["fill_order_notes_task"].delay.assert_not_called()
         mocks["send_message_task"].delay.assert_not_called()
+
+    def test_an_under_min_order_is_recorded_as_under_min(self):
+        _, mocks = self._run(is_under_min={"return_value": True})
+        self.assertIs(mocks["add_order"].call_args.kwargs["under_min"], True)
+
+    def test_an_order_over_the_minimum_is_not_recorded_as_under_min(self):
+        _, mocks = self._run(is_under_min={"return_value": False})
+        self.assertIs(mocks["add_order"].call_args.kwargs["under_min"], False)
+
+    def test_an_under_min_order_is_not_dispatched_to_a_driver_and_its_note_has_no_totals(self):
+        # a Pending order that is under the minimum: the items are still pulled, but nobody is dispatched
+        _, mocks = self._run(payload=dict(SAMPLE_ORDER, status="Pending"), is_under_min={"return_value": True})
+        mocks["prepare_order_task"].delay.assert_called_once_with(WJ_ID, False)
+        [call] = mocks["fill_order_notes_task"].delay.call_args_list
+        note = call.args[1]
+        self.assertEqual(note, "reached out about under min")
+        for total_or_eta in ("$", "TTP", "ETA", "cash"):
+            self.assertNotIn(total_or_eta, note)
+
+    def test_an_order_over_the_minimum_is_still_dispatched_when_pending(self):
+        _, mocks = self._run(payload=dict(SAMPLE_ORDER, status="Pending"), is_under_min={"return_value": False})
+        mocks["prepare_order_task"].delay.assert_called_once_with(WJ_ID, True)
 
     def test_under_min_order_sends_immediately(self):
         # under-minimum messages have no ETA window to review, so they keep
@@ -421,6 +492,17 @@ class TestNewOrderWithNoDriver(DbTruthCase):
         mocks["estimate_window"].assert_called_once()
 
 
+class TestAddOrderUnderMin(TestCase):
+    def test_under_min_is_saved_and_defaults_to_false(self):
+        from orders.services.engine import add_order
+
+        base = dict(order_city="Davis", customer_name="C", order_time=datetime(2026, 7, 20, 15, 0, 0))
+        add_order(order_id="u1", under_min=True, **base)
+        add_order(order_id="u2", **base)
+        self.assertTrue(Order.objects.get(order_id="u1").under_min)
+        self.assertFalse(Order.objects.get(order_id="u2").under_min)
+
+
 class TestAddStorefrontOrder(TestCase):
     def test_creates_completed_storefront_order_with_items(self):
         from orders.services.engine import add_storefront_order
@@ -442,3 +524,12 @@ class TestAddStorefrontOrder(TestCase):
         self.assertEqual(order.items.count(), 1)
         self.assertEqual(order.items.first().product_name, "Widget")
         self.assertEqual(order.items.first().quantity, 2)
+        self.assertEqual(order.webjoint_id, "")  # none given: the 3rd St pull is skipped for it
+
+    def test_saves_the_webjoint_id_so_its_items_can_be_pulled_from_the_third_st_kit(self):
+        from orders.services.engine import add_storefront_order
+
+        add_storefront_order(
+            order_id="s2", customer_name="Walk In", order_time=datetime(2026, 7, 20, 15, 0, 0), webjoint_id=WJ_ID
+        )
+        self.assertEqual(Order.objects.get(order_id="s2").webjoint_id, WJ_ID)

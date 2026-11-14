@@ -44,6 +44,8 @@ class NewOrderPayload:
     is_pending: bool  # WebJoint status "Pending": the order still has to be dispatched
     scheduled_start: Optional[datetime]
     scheduled_end: Optional[datetime]
+    # WebJoint status "Completed": nothing on the order can be changed any more
+    is_completed: bool = False
 
     def order_fields(self) -> Dict[str, Any]:
         """The fields every kind of order (delivery or storefront) is saved with."""
@@ -132,4 +134,5 @@ def parse_new_order(data: Any) -> NewOrderPayload:
         is_pending=data.get("status") == "Pending",
         scheduled_start=_time(cart["scheduledStart"], "cart.scheduledStart") if scheduled else None,
         scheduled_end=_time(cart["scheduledEnd"], "cart.scheduledEnd") if scheduled else None,
+        is_completed=str(data.get("status") or "").lower() == "completed",
     )

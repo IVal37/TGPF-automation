@@ -17,7 +17,7 @@ from django.contrib.auth.models import User
 from django.http import Http404
 from django.test import Client, RequestFactory, SimpleTestCase, TestCase, override_settings
 
-from orders.models import Driver, Notice, Order
+from orders.models import CustomerFlag, Driver, Notice, Order
 from orders.services.scrapers.errors import BeforeCommitError, at_commit, before_commit, fail
 from orders.services.scrapers.webjoint import StepFailure
 from orders.tasks import RETRYABLE_TASKS, failure_text
@@ -270,6 +270,141 @@ class TestPrepareOrderTaskNeverRepeatsAStep(TestCase):
     def test_nothing_is_dispatched_when_not_asked(self):
         result, scraper, *_ = self._run(dispatch_flag=False)
         scraper.assert_called_once_with(WJ, False)
+
+
+class TestPrepareThirdStOrderTask(TestCase):
+    """The 3rd St job (dispatch, note, kit pull in one login) hands a step that failed before its
+    commit to that step's own retrying task, with that step's own arguments, and never repeats one."""
+
+    def _run(self, failures=(), dispatch_flag=True):
+        from orders.tasks import prepare_third_st_order_task
+
+        names = ("dispatch_to_driver", "pull_from_third_st", "fill_order_notes", "pull_from_chiles")
+        steps = {name: MagicMock() for name in names}
+        with patch("orders.tasks.prepare_third_st_order", return_value=list(failures)) as scraper, patch.dict(
+            "orders.tasks._STEP_TASKS", steps
+        ), patch("orders.tasks.logger"):
+            result = prepare_third_st_order_task.apply(args=[WJ, dispatch_flag, "TTP: $5"])
+        return result, scraper, steps
+
+    def test_a_clean_run_hands_nothing_off(self):
+        result, scraper, steps = self._run()
+        scraper.assert_called_once_with(WJ, True, "TTP: $5")
+        for task in steps.values():
+            task.delay.assert_not_called()
+        self.assertTrue(result.successful())
+
+    def test_a_note_that_failed_before_its_commit_is_retried_with_its_own_text(self):
+        result, scraper, steps = self._run([StepFailure("fill_order_notes", _boom("edit notes"))])
+        steps["fill_order_notes"].delay.assert_called_once_with(WJ, "TTP: $5")
+        steps["pull_from_third_st"].delay.assert_not_called()
+        self.assertEqual(scraper.call_count, 1)
+
+    def test_a_pull_and_a_dispatch_that_failed_before_their_commit_are_each_handed_off_once(self):
+        failures = [
+            StepFailure("dispatch_to_driver", _boom("assign driver")),
+            StepFailure("pull_from_third_st", _boom()),
+        ]
+        result, scraper, steps = self._run(failures)
+        steps["dispatch_to_driver"].delay.assert_called_once_with(WJ)
+        steps["pull_from_third_st"].delay.assert_called_once_with(WJ)
+        steps["fill_order_notes"].delay.assert_not_called()
+
+    def test_a_failure_after_the_commit_is_raised_and_not_handed_off(self):
+        exc = RuntimeError("not in the 3rd St kit: Item A")
+        exc.step = "items not in 3rd St kit"
+        result, scraper, steps = self._run([StepFailure("pull_from_third_st", exc)])
+        steps["pull_from_third_st"].delay.assert_not_called()
+        self.assertTrue(result.failed())
+
+    def test_not_pending_is_passed_through_so_nothing_is_dispatched(self):
+        result, scraper, steps = self._run(dispatch_flag=False)
+        scraper.assert_called_once_with(WJ, False, "TTP: $5")
+
+
+class TestUnderMinTag(TestCase):
+    """The dispatcher can see which orders came in under the minimum."""
+
+    def setUp(self):
+        self.driver = Driver.objects.create(name="D1", is_active=True)
+
+    def _todays(self, **extra):
+        # the dashboard only lists today's orders
+        return _order(driver=self.driver, order_date=datetime.now(), **extra)
+
+    def _card_html(self):
+        from orders.views import pending_orders_partial
+
+        return pending_orders_partial(as_dispatcher(RequestFactory().get("/p"))).content.decode()
+
+    def _page_html(self):
+        from orders.views import order_list
+
+        return order_list(as_dispatcher(RequestFactory().get("/"))).content.decode()
+
+    def test_a_queue_card_for_an_under_min_order_has_the_tag(self):
+        self._todays(status=Order.Status.SENDING, under_min=True)
+        self.assertIn("UNDER MIN", self._card_html())
+
+    def test_a_normal_card_does_not(self):
+        self._todays(status=Order.Status.SENDING)
+        self.assertNotIn("UNDER MIN", self._card_html())
+
+    def test_an_under_min_order_out_for_delivery_has_the_tag_in_the_drivers_list(self):
+        # a sent order leaves the queue; this is where the dispatcher sees it afterwards
+        self._todays(status=Order.Status.SENT, under_min=True)
+        page = self._page_html()
+        self.assertIn("delivery-item", page)
+        self.assertIn("UNDER MIN", page)
+
+    def test_a_normal_order_out_for_delivery_does_not(self):
+        self._todays(status=Order.Status.SENT)
+        page = self._page_html()
+        self.assertIn("delivery-item", page)
+        self.assertNotIn("UNDER MIN", page)
+
+
+class TestMerchantPayTag(TestCase):
+    """Merchant pay customers are flagged for the dispatcher, whatever payment type came in."""
+
+    def setUp(self):
+        self.driver = Driver.objects.create(name="D1", is_active=True)
+        CustomerFlag.objects.create(name="Imran Rahim", merchant_pay=True)
+
+    def _todays(self, **extra):
+        return _order(driver=self.driver, order_date=datetime.now(), **extra)
+
+    def _card_html(self):
+        from orders.views import pending_orders_partial
+
+        return pending_orders_partial(as_dispatcher(RequestFactory().get("/p"))).content.decode()
+
+    def _page_html(self):
+        from orders.views import order_list
+
+        return order_list(as_dispatcher(RequestFactory().get("/"))).content.decode()
+
+    def test_a_flagged_customer_has_the_tag_even_when_the_order_says_cash(self):
+        self._todays(status=Order.Status.SENDING, customer_name="imran rahim", payment_type="Cash")
+        self.assertIn("MERCHANT PAY", self._card_html())
+
+    def test_an_order_whose_payment_type_is_merchant_pay_has_the_tag(self):
+        self._todays(status=Order.Status.SENDING, customer_name="Someone Else", payment_type="Merchant Pay - ACH")
+        self.assertIn("MERCHANT PAY", self._card_html())
+
+    def test_other_customers_do_not(self):
+        self._todays(status=Order.Status.SENDING, customer_name="Jane Doe", payment_type="Cash")
+        self.assertNotIn("MERCHANT PAY", self._card_html())
+
+    def test_the_tag_shows_in_the_drivers_list_after_sending(self):
+        self._todays(status=Order.Status.SENT, customer_name="Imran Rahim", payment_type="Cash")
+        page = self._page_html()
+        self.assertIn("delivery-item", page)
+        self.assertIn("MERCHANT PAY", page)
+
+    def test_a_normal_order_in_the_drivers_list_does_not(self):
+        self._todays(status=Order.Status.SENT, customer_name="Jane Doe")
+        self.assertNotIn("MERCHANT PAY", self._page_html())
 
 
 class TestSendMessageTask(TestCase):
@@ -705,3 +840,37 @@ class TestNoTelegramOutsideTheRestockDigests(SimpleTestCase):
         self.assertEqual(users, ["management/commands/send_test_message.py", "services/telegram.py", "tasks.py"])
         source = (root / "tasks.py").read_text()
         self.assertEqual(source.count("send_telegram_message("), 2)
+
+
+class TestThirdStPullFailure(TestCase):
+    """A storefront sale has no card on the dashboard, so its failure must show as a notice."""
+
+    def _fail(self, status, exc):
+        from orders.tasks import pull_from_third_st_task, record_failure
+
+        Order.objects.create(
+            order_id="s1",
+            webjoint_id=WJ,
+            customer_name="Walk In",
+            city="3rd St",
+            order_date=datetime(2026, 7, 20, 15, 0, 0),
+            status=status,
+        )
+        with self.assertLogs("orders.tasks", "ERROR"):
+            record_failure(pull_from_third_st_task, exc, [WJ], {})
+
+    def test_a_storefront_order_failure_is_a_dashboard_notice(self):
+        error = RuntimeError("not in the 3rd St kit: Item A")
+        error.step = "items not in 3rd St kit"
+        self._fail(Order.Status.STOREFRONT, error)
+        notice = Notice.objects.get()
+        self.assertEqual(notice.level, "error")
+        self.assertIn("3rd St pull failed", notice.message)
+        self.assertIn("s1", notice.message)
+        self.assertIn("Item A", notice.message)
+        self.assertEqual(Order.objects.get(order_id="s1").last_error, "")  # no invisible error on the order
+
+    def test_a_delivery_order_failure_still_lands_on_its_card(self):
+        self._fail(Order.Status.AWAITING_APPROVAL, _boom("open order"))
+        self.assertEqual(Notice.objects.count(), 0)
+        self.assertIn("3rd St pull failed", Order.objects.get(order_id="s1").last_error)

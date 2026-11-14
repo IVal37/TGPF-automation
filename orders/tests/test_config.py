@@ -223,6 +223,8 @@ class TestNewOrderUsesTheConfig(TestCase):
             "orders.services.intake.is_under_min", return_value=True
         ), patch("orders.tasks.send_message_task"), patch("orders.tasks.fill_order_notes_task"), patch(
             "orders.tasks.prepare_order_task"
+        ), patch("orders.tasks.prepare_third_st_order_task"), patch(
+            "orders.services.intake.get_storefront_order_notes", return_value="notes"
         ):
             response = new_order(request, key=settings.WEBHOOK_SECRET)
         return response, add_order, storefront

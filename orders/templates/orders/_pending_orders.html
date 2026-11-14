@@ -5,6 +5,8 @@
         <span class="dispatch-name">
           {{ item.order.customer_name }}
           {% if item.unassigned %}<span class="past-closing-flag unassigned-flag">UNASSIGNED</span>{% endif %}
+          {% if item.order.under_min %}<span class="past-closing-flag under-min-flag" title="Under the minimum: the customer was texted and the order is not dispatched to a driver">UNDER MIN</span>{% endif %}
+          {% if item.merchant_pay %}<span class="past-closing-flag merchant-pay-flag" title="Merchant pay customer: the order notes say merchant pay, not cash or TTP">MERCHANT PAY</span>{% endif %}
           {% if item.past_closing %}<span class="past-closing-flag">PAST CLOSING</span>{% endif %}
         </span>
         <span class="dispatch-city">{{ item.order.city }}</span>
@@ -45,7 +47,7 @@
         </div>
       {% endif %}
       {% if item.in_queue or item.unassigned %}
-      <div class="dispatch-payment">Payment: {% if item.order.payment_type %}{{ item.order.payment_type }}{% else %}checking&hellip;{% endif %}</div>
+      <div class="dispatch-payment">Payment: {% if item.merchant_pay %}Merchant Pay{% elif item.order.payment_type %}{{ item.order.payment_type }}{% else %}checking&hellip;{% endif %}</div>
       {% endif %}
 
       {% if item.linked_companion %}

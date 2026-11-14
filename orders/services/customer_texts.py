@@ -23,11 +23,15 @@ def render_dispatch_text(
     late_eta: str,
 ) -> str:
     """The dispatch SMS from its parts. early_eta/late_eta are already-formatted times ("2:30")."""
+    # a merchant pay customer pays that way whatever the order says: merchant pay is not something
+    # a customer can pick, so the list decides
+    is_merchant_pay = config.is_merchant_pay_customer(name, last_name)
+    if is_merchant_pay:
+        payment_type = PaymentType.MERCHANT_PAY
     rounded_total = round_money(adjusted_total(total, payment_type))
     in_area_text = f"will be in the area between {early_eta}-{late_eta}"
     card_fee_text = "" if payment_type in (PaymentType.CASH, PaymentType.MERCHANT_PAY) else "including card fee "
 
-    is_merchant_pay = config.is_merchant_pay_customer(name, last_name)
     merchant_pay_fee_text = "including Merchant Pay fee " if is_merchant_pay else ""
     merchant_pay_link_text = "I will send over your merchant pay link in a moment. " if is_merchant_pay else ""
 

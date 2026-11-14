@@ -76,6 +76,7 @@ def add_order(
     status: str = Order.Status.AWAITING_APPROVAL,
     scheduled_start: Optional[datetime] = None,
     scheduled_end: Optional[datetime] = None,
+    under_min: bool = False,
 ) -> Order:
     # with nobody on shift the order is still saved (driver=None); a dispatcher
     # assigns it later with assign_order, which is when its ETA is computed
@@ -85,6 +86,7 @@ def add_order(
         order_id=order_id,
         webjoint_id=webjoint_id,
         weedmaps_order_id=weedmaps_order_id,
+        under_min=under_min,
         status=status,
         scheduled_start=scheduled_start,
         scheduled_end=scheduled_end,
@@ -133,9 +135,13 @@ def add_storefront_order(
     total: Decimal = Decimal("0"),
     delivery_fee: Decimal = Decimal("0"),
     items: list = None,
-) -> None:
+    webjoint_id: str = "",
+    payment_type: str = "",
+) -> Order:
     order = Order(
         order_id=order_id,
+        webjoint_id=webjoint_id,
+        payment_type=payment_type,
         customer_name=customer_name,
         city=STOREFRONT_CITY,
         order_date=order_time,
@@ -148,6 +154,7 @@ def add_storefront_order(
     )
     order.save()
     _save_items(order, items)
+    return order
 
 
 # complete an order. If it was out with a driver today, that driver is now in the

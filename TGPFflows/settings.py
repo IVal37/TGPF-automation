@@ -203,6 +203,8 @@ BROWSER_TASKS = (
     "send_message_task",
     "fill_order_notes_task",
     "pull_from_chiles_task",
+    "pull_from_third_st_task",
+    "prepare_third_st_order_task",
     "dispatch_to_driver_task",
     "prepare_order_task",
     "resolve_payment_type_task",

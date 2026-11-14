@@ -24,7 +24,9 @@ from orders.services.scrapers.webjoint import (
     dispatch_to_driver,
     fill_order_notes,
     prepare_order,
+    prepare_third_st_order,
     pull_from_chiles,
+    pull_from_third_st,
 )
 from orders.services.scrapers.weedmaps import get_wm_payment_type
 from orders.services.telegram import send_telegram_message
@@ -88,7 +90,8 @@ def record_failure(task, exc, args, kwargs) -> None:
     text = failure_text(task.action, exc, order, ref)
     logger.error("%s", text)
 
-    if order is None:
+    # a storefront sale has no card on the dashboard to show an error on, so it becomes a notice
+    if order is None or order.status == OrderStatus.STOREFRONT:
         add_notice(text, "error")
         return
     Order.objects.filter(pk=order.pk).update(
@@ -118,16 +121,40 @@ def pull_from_chiles_task(order_id: str) -> None:
     pull_from_chiles(order_id)
 
 
+# a 3rd St storefront order: pull its items from the 3rd St kit. order_id is the WebJoint _id.
+@shared_task(base=OrderTask, action="3rd St pull", order_key="webjoint_id")
+def pull_from_third_st_task(order_id: str) -> None:
+    pull_from_third_st(order_id)
+
+
 @shared_task(base=OrderTask, action="Driver dispatch", order_key="webjoint_id")
 def dispatch_to_driver_task(order_id: str) -> None:
     dispatch_to_driver(order_id)
 
 
-# The scraper to re-run on its own for each step of prepare_order that failed before its commit
+# The scraper to re-run on its own for each step of a one-login order job that failed before its commit
 _STEP_TASKS = {
     "dispatch_to_driver": dispatch_to_driver_task,
     "pull_from_chiles": pull_from_chiles_task,
+    "pull_from_third_st": pull_from_third_st_task,
+    "fill_order_notes": fill_order_notes_task,
 }
+
+
+# What to do with the failures a one-login job (prepare_order, prepare_third_st_order) returned: a
+# step that failed before its commit is handed to its own task, which retries by itself; one that
+# failed after its commit is raised here (never retried). No step is run twice.
+def _settle_step_failures(failures, order_id: str, notes: str = "") -> None:
+    after_commit = []
+    for failure in failures:
+        if isinstance(failure.error, BeforeCommitError):
+            # nothing happened yet, so this step can retry on its own
+            args = (order_id, notes) if failure.step == "fill_order_notes" else (order_id,)
+            _STEP_TASKS[failure.step].delay(*args)
+        else:
+            after_commit.append(failure.error)
+    if after_commit:
+        raise after_commit[0]
 
 
 # Dispatch the order to a driver (when `dispatch` is true, i.e. it is still Pending) and pull its
@@ -142,14 +169,14 @@ _STEP_TASKS = {
 # raises BeforeCommitError before any step starts, and the whole task is retried.
 @shared_task(base=OrderTask, action="Order prep (pull/dispatch)", order_key="webjoint_id")
 def prepare_order_task(order_id: str, dispatch: bool) -> None:
-    after_commit = []
-    for failure in prepare_order(order_id, dispatch):
-        if isinstance(failure.error, BeforeCommitError):
-            _STEP_TASKS[failure.step].delay(order_id)  # nothing happened yet, so it can retry on its own
-        else:
-            after_commit.append(failure.error)
-    if after_commit:
-        raise after_commit[0]
+    _settle_step_failures(prepare_order(order_id, dispatch), order_id)
+
+
+# The same for a 3rd St storefront order: dispatch it (when `dispatch`), write its note (`notes`),
+# and pull its items from the 3rd St kit, in one login. Never queued for a completed order.
+@shared_task(base=OrderTask, action="3rd St order prep", order_key="webjoint_id")
+def prepare_third_st_order_task(order_id: str, dispatch: bool, notes: str) -> None:
+    _settle_step_failures(prepare_third_st_order(order_id, dispatch, notes), order_id, notes)
 
 
 # looks up the Weedmaps payment type for a Weedmaps-sourced order and saves it.

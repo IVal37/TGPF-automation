@@ -238,7 +238,8 @@ class TestPendingCardsQueries(DashboardCase):
 
     def test_the_number_of_queries_does_not_grow_with_the_number_of_cards(self):
         self._queue_orders(2)
-        with self.assertNumQueries(2):
+        # orders, their linked companions, and the merchant pay customer names: none per card
+        with self.assertNumQueries(3):
             self.assertEqual(len(dashboard.pending_cards()), 2)
         for i in range(2, 8):
             self._order(
@@ -248,7 +249,7 @@ class TestPendingCardsQueries(DashboardCase):
                 driver=Driver.objects.first(),
                 customer_name="Frank Sinatra Medical",
             )
-        with self.assertNumQueries(2):
+        with self.assertNumQueries(3):
             self.assertEqual(len(dashboard.pending_cards()), 8)
 
 

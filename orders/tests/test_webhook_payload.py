@@ -54,6 +54,12 @@ class TestParseNewOrder(SimpleTestCase):
         self.assertEqual(result.scheduled_end - result.scheduled_start, timedelta(hours=1))
         self.assertTrue(result.is_pending)
 
+    def test_a_completed_order_is_flagged_because_it_can_no_longer_be_changed(self):
+        self.assertFalse(parse_new_order(dict(SAMPLE_ORDER, status="Pending")).is_completed)
+        self.assertTrue(parse_new_order(dict(SAMPLE_ORDER, status="Completed")).is_completed)
+        self.assertTrue(parse_new_order(dict(SAMPLE_ORDER, status="completed")).is_completed)
+        self.assertFalse(parse_new_order(dict(SAMPLE_ORDER)).is_completed)
+
     def test_asap_cart_has_no_scheduled_window(self):
         cart = {
             "deliveryTiming": "ASAP",

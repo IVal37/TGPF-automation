@@ -27,6 +27,7 @@ from selenium.common.exceptions import NoSuchElementException, TimeoutException,
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 
+from orders.constants import THIRD_ST_KIT
 from orders.services.scrapers import browser, merchant_pay, talkroute, webjoint, weedmaps
 from orders.services.scrapers.browser import ci_contains
 from orders.services.scrapers.errors import BeforeCommitError
@@ -575,6 +576,120 @@ class ScraperTraceTests(SimpleTestCase):
         )
         self.assert_raised("BeforeCommitError", "login")
         self.assertNotIn(f"orders/{ORDER_ID}/show", json.dumps(self.trace, default=str))  # no order was opened
+
+    # ── 3rd St: pull a storefront order's items from the 3rd St kit ────────
+
+    def _third_st_dom(self, rows, kit_in_stock=True, extra=None):
+        dom = {**order_page(), (By.XPATH, webjoint._ITEM_ROWS_XPATH): rows, **(extra or {})}
+        if kit_in_stock:
+            dom[(By.XPATH, webjoint._THIRD_ST_OPTION_XPATH)] = [spec("@ " + THIRD_ST_KIT)]
+        return dom
+
+    def test_third_st_option_is_the_kits_full_name(self):
+        self.assertIn(
+            "@ THIRD ST INVENTORY (Do not Close|Pause) Must RESTOCK digital & physical", webjoint._THIRD_ST_OPTION_XPATH
+        )
+
+    def test_pull_from_third_st_switches_items_and_skips_ones_already_there(self):
+        rows = [
+            spec("Item A\nChiles Rd Shop"),
+            spec(f"Item B\n{THIRD_ST_KIT}"),
+            spec("Item C\nStarting Shift Mobile Inventory"),
+        ]
+        self.run_scenario(
+            "webjoint_pull_from_third_st",
+            lambda: webjoint.pull_from_third_st(ORDER_ID),
+            dom=self._third_st_dom(rows),
+        )
+        self.assertIsNone(self.raised)
+        saves = [e for e in self.trace if e[0] == "click" and "Save Changes" in json.dumps(e)]
+        self.assertEqual(len(saves), 2)  # items A and C; B was already on the kit
+        # the order is opened by its own id, and nothing is ever pulled from Chiles here
+        self.assertIn(["get", f"{webjoint._WEBJOINT_URL}orders/{ORDER_ID}/show"], self.trace)
+        self.assertNotIn('Chiles Rd Shop"', json.dumps([e for e in self.trace if e[0] == "find_elements"]))
+
+    def test_pull_from_third_st_leaves_an_item_the_kit_has_no_stock_of_and_says_so(self):
+        rows = [spec("Item A\nChiles Rd Shop"), spec("Item B\nChiles Rd Shop")]
+        self.run_scenario(
+            "webjoint_pull_from_third_st_out_of_stock",
+            lambda: webjoint.pull_from_third_st(ORDER_ID),
+            dom=self._third_st_dom(rows, kit_in_stock=False),
+        )
+        # nothing was saved, both items were reported, and it is not an automatic-retry error
+        self.assertFalse([e for e in self.trace if e[0] == "click" and "Save Changes" in json.dumps(e)])
+        self.assert_raised("RuntimeError", "items not in 3rd St kit")
+        self.assertEqual(str(self.raised), "not in the 3rd St kit: Item A, Item B")
+
+    def test_pull_from_third_st_row_fails_before_any_save(self):
+        rows = [spec("Item A\nChiles Rd Shop", dom={(By.XPATH, webjoint._EDIT_BUTTON_XPATH): MISSING})]
+        self.run_scenario(
+            "webjoint_pull_from_third_st_fails_before_save",
+            lambda: webjoint.pull_from_third_st(ORDER_ID),
+            dom=self._third_st_dom(rows),
+        )
+        self.assert_raised("BeforeCommitError", "row 0")  # nothing changed, so a retry is safe
+
+    # the three 3rd St jobs in one login: dispatch (if Pending), the payment note, the kit pull
+    _CONFIRM = "/html/body/div[5]/div[2]/div/div[2]/div[2]/button[1]/span[1]"
+    _NOTES_SAVE = "/html/body/div[4]/div[2]/div[2]/form/div[2]/button"
+
+    def _prepare_third_st(self, name, dispatch, extra=None):
+        self.run_scenario(
+            name,
+            lambda: webjoint.prepare_third_st_order(ORDER_ID, dispatch, "TTP: $51.50"),
+            dom=self._third_st_dom([spec("Item A\nChiles Rd Shop")], extra=extra),
+        )
+        return json.dumps(self.trace, default=str)
+
+    def test_prepare_third_st_order_dispatches_notes_then_pulls_in_one_login(self):
+        flat = self._prepare_third_st("webjoint_prepare_third_st_order", True)
+        self.assertEqual(self.result, [])
+        self.assertEqual(self.trace.count(["get", webjoint._WEBJOINT_URL]), 1)  # ONE login
+        # in order: dispatch confirmed, note saved, then the item switched and saved
+        self.assertLess(flat.index(self._CONFIRM), flat.index(self._NOTES_SAVE))
+        self.assertLess(flat.index(self._NOTES_SAVE), flat.index("Save Changes"))
+        self.assertIn("TTP: $51.50", flat)  # the note text is what gets typed
+
+    def test_prepare_third_st_order_does_not_dispatch_an_order_that_is_not_pending(self):
+        flat = self._prepare_third_st("webjoint_prepare_third_st_order_not_pending", False)
+        self.assertEqual(self.result, [])
+        self.assertNotIn("selectActionButton", flat)
+        self.assertIn(self._NOTES_SAVE, flat)
+        self.assertIn("Save Changes", flat)  # the note and the pull still happen
+
+    def test_prepare_third_st_order_a_failed_note_does_not_stop_the_pull(self):
+        flat = self._prepare_third_st(
+            "webjoint_prepare_third_st_order_note_fails_pull_still_runs",
+            True,
+            extra={(By.XPATH, self._NOTES_SAVE): [spec(click_error="save click failed")]},
+        )
+        [failure] = self.result
+        self.assertEqual(
+            (failure.step, type(failure.error).__name__, failure.error.step),
+            ("fill_order_notes", "RuntimeError", "save notes"),
+        )
+        self.assertIn("Save Changes", flat)  # the pull still ran
+        self.assertEqual(  # and the failed step kept its capture, named for it
+            sorted(path.name for path in self.failure_dir.iterdir()),
+            [f"fill_order_notes-{ORDER_ID}-20260720-140000.html"],
+        )
+
+    def test_prepare_third_st_order_a_failed_login_raises_before_any_step(self):
+        self.run_scenario(
+            "webjoint_prepare_third_st_order_login_fails",
+            lambda: webjoint.prepare_third_st_order(ORDER_ID, True, "note"),
+            dom=self._third_st_dom([], extra={(By.CLASS_NAME, "c199.c13"): MISSING}),
+        )
+        self.assert_raised("BeforeCommitError", "login")
+        self.assertNotIn(f"orders/{ORDER_ID}/show", json.dumps(self.trace, default=str))
+
+    def test_pull_from_third_st_wrong_order(self):
+        self.run_scenario(
+            "webjoint_pull_from_third_st_wrong_order",
+            lambda: webjoint.pull_from_third_st(ORDER_ID),
+            dom=order_page(OTHER_ORDER_ID),
+        )
+        self.assert_raised("WrongOrderError", "open order")
 
     def test_dispatch_fails_at_the_confirm_click(self):
         confirm = "/html/body/div[5]/div[2]/div/div[2]/div[2]/button[1]/span[1]"

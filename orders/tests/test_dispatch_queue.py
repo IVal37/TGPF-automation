@@ -362,6 +362,14 @@ class TestSendDispatchPaymentGate(TestCase):
         # the ETA edit isn't applied either: nothing about a refused send sticks
         self.assertEqual(self.order.eta_start, datetime(2026, 7, 20, 14, 30, 0))
 
+    def test_a_merchant_pay_customer_is_never_held_for_the_payment_type(self):
+        Order.objects.filter(order_id="9001").update(customer_name="Imran Rahim")
+        response, send_task, notes_task = self._send()
+        send_task.delay.assert_called_once()
+        self.assertIn("merchant pay", notes_task.delay.call_args.args[1])
+        self.assertNotIn("cash", notes_task.delay.call_args.args[1])
+        self.assertEqual(self.order.payment_type, "")  # nothing was filled in as cash
+
     def test_send_as_cash_sets_cash_and_sends(self):
         _, send_task, notes_task = self._send(as_cash="1")
         self.assertEqual(self.order.payment_type, "Cash")

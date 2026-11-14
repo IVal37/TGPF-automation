@@ -269,6 +269,8 @@ h1 {
 .notice form { margin: 0; }
 
 .unassigned-flag { color: #b7791f; border-color: #b7791f; }
+.under-min-flag { color: #2b6cb0; border-color: #2b6cb0; }
+.merchant-pay-flag { color: #6b46c1; border-color: #6b46c1; }
 
 .dispatch-card.unassigned { border-left: 4px solid #b7791f; }
 

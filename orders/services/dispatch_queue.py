@@ -89,7 +89,9 @@ def send_dispatch(order_id: str, eta_start: str = "", eta_end: str = "", as_cash
     if order.driver_id is None:
         raise ActionRejected(f"Order {order_id} has no driver yet, so there is no ETA window to send.")
 
-    if not order.payment_type:
+    if config.is_merchant_pay_order(order):
+        pass  # they pay by merchant pay whatever the order says, so there is nothing to wait for
+    elif not order.payment_type:
         # the payment type changes the price in the text; sending before it's known would quote the wrong total
         if not as_cash:
             raise ActionRejected(f"Order {order_id}: the payment type is not known yet, so it was not sent.")

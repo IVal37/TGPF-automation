@@ -106,7 +106,7 @@
           <div class="delivery-list">
             {% for order in entry.out_for_delivery %}
               <div class="delivery-item">
-                <span>{{ order.customer_name }} &mdash; {{ order.city }}</span>
+                <span>{{ order.customer_name }} &mdash; {{ order.city }}{% if order.under_min %} <span class="past-closing-flag under-min-flag" title="Under the minimum: the customer was texted and the order is not dispatched to a driver">UNDER MIN</span>{% endif %}{% if order.merchant_pay %} <span class="past-closing-flag merchant-pay-flag" title="Merchant pay customer: the order notes say merchant pay, not cash or TTP">MERCHANT PAY</span>{% endif %}</span>
                 <form method="post" action="{% url 'complete_order_manual' %}">
                   {% csrf_token %}
                   <input type="hidden" name="order_id" value="{{ order.order_id }}">

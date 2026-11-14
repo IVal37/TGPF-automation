@@ -7,7 +7,7 @@ from typing import Dict, List
 from django.db.models import Prefetch
 
 from orders.models import QUEUE_STATUSES, Driver, Order, OrderStatus
-from orders.services import queries
+from orders.services import config, queries
 from orders.services.customers import is_fsa_fsm
 from orders.services.hours import is_past_closing
 
@@ -24,6 +24,7 @@ def pending_cards() -> List[Dict]:
     # only FSA/FSM cards offer the "link to..." dropdown, and it never lists other FSA/FSM orders
     link_targets = [o for o in orders if not is_fsa_fsm(o.customer_name)]
 
+    merchant_pay = config.merchant_pay_names()
     cards = []
     for order in orders:
         fsa_fsm = is_fsa_fsm(order.customer_name)
@@ -45,6 +46,7 @@ def pending_cards() -> List[Dict]:
                 "eta_end_value": order.eta_end.strftime("%H:%M") if order.eta_end else "",
                 "past_closing": in_queue and bool(order.eta_start) and is_past_closing(order.eta_start),
                 "is_fsa_fsm": fsa_fsm,
+                "merchant_pay": config.is_merchant_pay_order(order, merchant_pay),
                 # set once an FSA/FSM order is linked to this (a real customer's) order as the
                 # second part of a legal-limit split
                 "linked_companion": companions[0] if companions else None,
@@ -56,7 +58,11 @@ def pending_cards() -> List[Dict]:
 
 def driver_panel() -> List[Dict]:
     """Every driver (on shift or not) with what they are currently out delivering."""
-    return [
-        {"driver": driver, "out_for_delivery": list(queries.out_for_delivery(driver.pk)) if driver.is_active else []}
-        for driver in Driver.objects.order_by("pk")
-    ]
+    merchant_pay = config.merchant_pay_names()
+    panel = []
+    for driver in Driver.objects.order_by("pk"):
+        orders = list(queries.out_for_delivery(driver.pk)) if driver.is_active else []
+        for order in orders:
+            order.merchant_pay = config.is_merchant_pay_order(order, merchant_pay)
+        panel.append({"driver": driver, "out_for_delivery": orders})
+    return panel

@@ -17,6 +17,7 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 
 # imports from project
+from orders.constants import THIRD_ST_KIT
 from orders.services.scrapers.browser import (
     BLOCK,
     browser_session,
@@ -42,6 +43,8 @@ _SAVE_CHANGES_XPATH = '//button[contains(.,"Save Changes")]'
 _CANCEL_XPATH = '//*[text()="Cancel"]'
 # The order page's item rows are the only table rows with an edit (pencil) button. Matching every
 # `//tbody/tr` also catches the driver-assignment row below them, which has none.
+# the "Pulling From" choice for the 3rd St kit: kits and locations are listed as "@ <name>"
+_THIRD_ST_OPTION_XPATH = f'//*[@role="option" and contains(.,"@ {THIRD_ST_KIT}")]'
 _EDIT_BUTTON_XPATH = './/button[.//*[local-name()="path"][contains(@d,"M3 17.25")]]'
 _ITEM_ROWS_XPATH = f"//tbody/tr[{_EDIT_BUTTON_XPATH}]"
 
@@ -146,6 +149,10 @@ def _try_cancel(driver) -> None:
 # click and what follows propagate as-is and are never retried automatically.
 @_webjoint_session
 def fill_order_notes(driver, wait, order_id: str, order_notes: str) -> None:
+    _fill_order_notes(driver, wait, order_id, order_notes)
+
+
+def _fill_order_notes(driver, wait, order_id: str, order_notes: str) -> None:
     save_locator = (By.XPATH, "/html/body/div[4]/div[2]/div[2]/form/div[2]/button")
     with before_commit("open order"):
         _open_order(driver, wait, order_id)
@@ -381,6 +388,103 @@ def _remove_from_kits(driver, wait, order_id: str, kit_removals: list, committed
         failures.append(("open Kits", e))
 
 
+# A 3rd St storefront order: switch each item to be pulled from the 3rd St kit (THIRD_ST_KIT), the
+# way pull_from_chiles switches delivery items to Chiles. An item already pulled from the kit is
+# left alone. An item the kit has no stock of is NOT changed: it is collected and reported at the
+# end (after the others are done) so staff know the kit needs restocking or the order fixing.
+#
+# The commit point is a row's Save Changes click. Until then a failure raises BeforeCommitError
+# (nothing changed, a retry is safe); after one it is raised as-is and never retried automatically.
+# A kit with no stock is not a transient failure, so it is never retried either.
+@_webjoint_session
+def pull_from_third_st(driver, wait, order_id: str) -> None:
+    _pull_from_third_st(driver, wait, order_id)
+
+
+def _pull_from_third_st(driver, wait, order_id: str) -> None:
+    with before_commit("open order"):
+        _open_order(driver, wait, order_id)
+
+    time.sleep(1)
+
+    committed = []  # an item is added just before each save click
+    failures = []  # (step, exception) for each row that failed
+    out_of_stock = []  # item names the 3rd St kit has none of
+    try:
+        # iterate by index so a row that is left alone is not visited twice
+        row_count = len(driver.find_elements(By.XPATH, _ITEM_ROWS_XPATH))
+        for idx in range(row_count):
+            try:
+                if not _pull_third_st_row(driver, wait, idx, committed, out_of_stock):
+                    break
+            except Exception as e:
+                logger.error("pull_from_third_st (order %s): row %d failed: %s", order_id, idx, e)
+                failures.append((f"row {idx}", e))
+                _try_cancel(driver)
+    except Exception as e:
+        logger.error("pull_from_third_st (order %s): row loop failed: %s", order_id, e)
+        failures.append(("read order rows", e))
+
+    if out_of_stock:
+        logger.error("pull_from_third_st (order %s): not in the 3rd St kit: %s", order_id, ", ".join(out_of_stock))
+
+    if failures:
+        step, exc = failures[0]
+        if len(failures) > 1:
+            step += f" (+{len(failures) - 1} more)"
+        fail(step, exc, bool(committed))
+
+    if out_of_stock:
+        error = RuntimeError("not in the 3rd St kit: " + ", ".join(out_of_stock))
+        error.step = "items not in 3rd St kit"
+        raise error
+
+
+def _pull_third_st_row(driver, wait, idx: int, committed: list, out_of_stock: list) -> bool:
+    """Switch one item row to the 3rd St kit. Returns False when the table has fewer rows than
+    expected (stop looping). The same steps as pull_from_chiles' single-source rows."""
+    rows = driver.find_elements(By.XPATH, _ITEM_ROWS_XPATH)
+    if idx >= len(rows):
+        return False
+    row = rows[idx]
+    if THIRD_ST_KIT in row.text:
+        return True  # already pulled from the 3rd St kit
+
+    item_name = row.text.split("\n")[0].strip()
+    edit_btn = row.find_element(By.XPATH, _EDIT_BUTTON_XPATH)
+    scroll_into_view(driver, edit_btn)
+    time.sleep(0.5)
+    edit_btn.click()
+
+    pulling_from_button = wait.until(
+        EC.element_to_be_clickable((By.XPATH, '//div[@role="button" and .//*[contains(text(),"Pulling From")]]'))
+    )
+    scroll_into_view(driver, pulling_from_button)
+    time.sleep(0.5)
+    pulling_from_button.click()
+    time.sleep(0.5)
+
+    package_select_control = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "div.css-1j4kz5m")))
+    scroll_into_view(driver, package_select_control)
+    time.sleep(0.3)
+    package_select_control.click()
+    time.sleep(1)
+
+    kit_options = driver.find_elements(By.XPATH, _THIRD_ST_OPTION_XPATH)
+    time.sleep(1)
+
+    if kit_options:
+        kit_options[0].click()
+        time.sleep(1.5)
+        _click_save_changes(wait, committed)
+    else:
+        out_of_stock.append(item_name)
+        click(wait, (By.XPATH, _CANCEL_XPATH))
+
+    time.sleep(1)
+    return True
+
+
 # The commit point is the click on the assign-driver dialog's confirm button.
 # Everything before it raises BeforeCommitError (no driver assigned, a retry is
 # safe); the confirm click and what follows propagate as-is, never auto-retried.
@@ -422,28 +526,46 @@ def _dispatch_to_driver(driver, wait, order_id: str) -> None:
 
 
 class StepFailure(NamedTuple):
-    step: str  # the scraper that failed: "dispatch_to_driver" or "pull_from_chiles"
+    step: str  # the scraper that failed, e.g. "dispatch_to_driver"
     error: Exception
 
 
-# A new order's two WebJoint jobs in ONE login: dispatch it to a driver first (only when `dispatch`
-# is true), then pull its items from Chiles. A step that fails must not stop the other, so each
-# one's failure is caught here, given the screenshot and page source it would have had in a session
-# of its own, and returned for the task to classify (a BeforeCommitError is safe to retry, anything
-# else may have gone through). A failed login raises BeforeCommitError before either step starts.
-@_webjoint_session
-def prepare_order(driver, wait, order_id: str, dispatch: bool) -> List[StepFailure]:
-    steps = [("dispatch_to_driver", _dispatch_to_driver)] if dispatch else []
-    steps.append(("pull_from_chiles", _pull_from_chiles))
+# Runs one order's steps in a single logged-in session. A step that fails must not stop the others,
+# so each one's failure is caught here, given the screenshot and page source it would have had in a
+# session of its own, and returned for the task to classify (a BeforeCommitError is safe to retry,
+# anything else may have gone through).
+def _run_steps(driver, wait, order_id: str, caller: str, steps: list) -> List[StepFailure]:
     failures = []
     for name, step in steps:
         try:
             step(driver, wait, order_id)
         except Exception as e:
-            logger.exception("prepare_order (order %s): %s failed", order_id, name)
+            logger.exception("%s (order %s): %s failed", caller, order_id, name)
             report_failure(driver, name, order_id, e)
             failures.append(StepFailure(name, e))
     return failures
+
+
+# A new delivery order's two WebJoint jobs in ONE login: dispatch it to a driver first (only when
+# `dispatch` is true), then pull its items from Chiles. A failed login raises BeforeCommitError
+# before either step starts.
+@_webjoint_session
+def prepare_order(driver, wait, order_id: str, dispatch: bool) -> List[StepFailure]:
+    steps = [("dispatch_to_driver", _dispatch_to_driver)] if dispatch else []
+    steps.append(("pull_from_chiles", _pull_from_chiles))
+    return _run_steps(driver, wait, order_id, "prepare_order", steps)
+
+
+# A new 3rd St storefront order's WebJoint jobs in ONE login: dispatch it to a driver (only when
+# `dispatch` is true, i.e. it is still Pending), write its note (payment, no ETA), and pull its
+# items from the 3rd St kit. Nothing on an order can be changed once it is completed, so the task
+# is only queued for an order that is not. A failed login raises BeforeCommitError before any step.
+@_webjoint_session
+def prepare_third_st_order(driver, wait, order_id: str, dispatch: bool, notes: str) -> List[StepFailure]:
+    steps = [("dispatch_to_driver", _dispatch_to_driver)] if dispatch else []
+    steps.append(("fill_order_notes", lambda driver, wait, order_id: _fill_order_notes(driver, wait, order_id, notes)))
+    steps.append(("pull_from_third_st", _pull_from_third_st))
+    return _run_steps(driver, wait, order_id, "prepare_third_st_order", steps)
 
 
 # the dropdown option whose full rendered text exactly matches `text`, or None.

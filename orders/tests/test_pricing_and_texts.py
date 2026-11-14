@@ -209,3 +209,103 @@ class TestCombinedTotalInMessaging(TestCase):
 
         notes = get_order_notes(self.primary)
         self.assertIn("77.25", notes)  # 75.00 * 1.03
+
+
+class TestStorefrontOrderNotes(TestCase):
+    """The 3rd St note is the payment line (cash, or TTP with the total) and has no ETA line."""
+
+    def _order(self, payment_type, source="POS"):
+        return Order.objects.create(
+            order_id="s1",
+            customer_name="Walk In",
+            city="3rd St",
+            order_date=datetime(2026, 7, 20, 14, 0, 0),
+            subtotal=Decimal("50.00"),
+            total=Decimal("50.00"),
+            payment_type=payment_type,
+            source=source,
+        )
+
+    def test_cash_says_cash_and_what_it_would_be_on_card(self):
+        from orders.services.note import get_storefront_order_notes
+
+        self.assertEqual(get_storefront_order_notes(self._order("Cash")), "cash\nif TTP: $51.50")
+
+    def test_a_card_order_says_ttp_with_the_total(self):
+        from orders.services.note import get_storefront_order_notes
+
+        self.assertEqual(get_storefront_order_notes(self._order("Debit")), "TTP: $51.50")
+
+    def test_there_is_no_eta_line(self):
+        from orders.services.note import get_storefront_order_notes
+
+        for payment_type in ("Cash", "Debit", "Merchant Pay - ACH"):
+            self.assertNotIn("ETA", get_storefront_order_notes(self._order(payment_type)))
+            Order.objects.all().delete()
+
+    def test_merchant_pay_note_is_just_merchant_pay(self):
+        from orders.services.note import get_order_notes, get_storefront_order_notes
+
+        order = self._order("Merchant Pay - ACH")
+        self.assertEqual(get_storefront_order_notes(order), "merchant pay")
+        self.assertEqual(get_order_notes(order), "merchant pay\nETA: TBD")
+
+
+class TestMerchantPayNotes(TestCase):
+    """A merchant pay customer's note says merchant pay, whatever payment type the order shows."""
+
+    def setUp(self):
+        from orders.models import CustomerFlag
+
+        CustomerFlag.objects.create(name="Imran Rahim", merchant_pay=True)
+
+    def _order(self, customer_name="Imran Rahim", payment_type="Cash"):
+        return Order.objects.create(
+            order_id="mp1",
+            customer_name=customer_name,
+            city="Davis",
+            order_date=datetime(2026, 7, 20, 14, 0, 0),
+            subtotal=Decimal("50.00"),
+            total=Decimal("50.00"),
+            payment_type=payment_type,
+            source="POS",
+        )
+
+    def test_a_flagged_customer_paying_cash_or_card_gets_merchant_pay(self):
+        from orders.services.note import get_order_notes
+
+        for payment_type in ("Cash", "Debit"):
+            with self.subTest(payment_type):
+                self.assertEqual(get_order_notes(self._order(payment_type=payment_type)), "merchant pay\nETA: TBD")
+                Order.objects.all().delete()
+
+    def test_a_flagged_customers_text_quotes_the_merchant_pay_total_whatever_the_order_says(self):
+        from orders.services.customer_texts import dispatch_text
+
+        for payment_type in ("Cash", "Debit"):
+            with self.subTest(payment_type):
+                order = self._order(payment_type=payment_type)
+                order.eta_start, order.eta_end = datetime(2026, 7, 20, 14, 30), datetime(2026, 7, 20, 15, 30)
+                msg = dispatch_text(order)
+                self.assertIn("$51.48", msg)  # 50 + 2.25% + 0.35
+                self.assertIn("including Merchant Pay fee", msg)
+                self.assertNotIn("card fee", msg)
+                self.assertIn("merchant pay link", msg)
+                Order.objects.all().delete()
+
+    def test_a_flagged_customer_at_3rd_st_gets_plain_merchant_pay(self):
+        from orders.services.note import get_storefront_order_notes
+
+        self.assertEqual(get_storefront_order_notes(self._order()), "merchant pay")
+
+    def test_the_note_has_no_cash_or_ttp_wording(self):
+        from orders.services.note import get_order_notes
+
+        note = get_order_notes(self._order())
+        self.assertNotIn("cash", note)
+        self.assertNotIn("TTP", note)
+
+    def test_other_customers_are_unchanged(self):
+        from orders.services.note import get_order_notes
+
+        self.assertTrue(get_order_notes(self._order(customer_name="Jane Doe")).startswith("cash"))

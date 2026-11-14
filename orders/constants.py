@@ -19,6 +19,9 @@ class PaymentType:
 HOME_CITY = "Davis"
 # the "city" stored on walk-in storefront sales
 STOREFRONT_CITY = "3rd St"
+# the WebJoint kit that holds the 3rd St storefront's stock; a storefront order's items are
+# pulled from it (webjoint.pull_from_third_st)
+THIRD_ST_KIT = "THIRD ST INVENTORY (Do not Close|Pause) Must RESTOCK digital & physical"
 
 # ── Fees and minimums ────────────────────────────────────────────────────────
 # merchant-pay (ACH) orders pay 2.25% plus 35 cents on top of the total
